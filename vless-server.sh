@@ -1,6 +1,6 @@
 #!/bin/bash 
 #═══════════════════════════════════════════════════════════════════════════════
-#  多协议代理一键部署脚本 v3.5.9 [服务端]
+#  多协议代理一键部署脚本 v3.5.10 [服务端]
 #  
 #  架构升级:
 #    • Xray 核心: 处理 TCP/TLS 协议 (VLESS/VMess/Trojan/SOCKS/SS2022)
@@ -17,10 +17,9 @@
 #  项目地址: https://github.com/Zyx0rx/vless-all-in-one
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.5.9"
+readonly VERSION="3.5.10"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/supernene/vio"
-readonly SCRIPT_REPO="supernene/vio"
 readonly SCRIPT_RAW_URL="https://raw.githubusercontent.com/supernene/vio/main/vless-server.sh"
 readonly CFG="/etc/vless-reality"
 readonly ACME_DEFAULT_EMAIL="acme@vaio.com"
@@ -7348,38 +7347,52 @@ _is_cache_fresh() {
     [[ $age -lt $VERSION_CACHE_TTL ]]
 }
 
-# 下载脚本到临时文件（回显临时文件路径）
+# 版本声明位于脚本头部。检查和下载共用同一个 URL，避开旧的分支缓存。
+_script_check_url() {
+    printf '%s?check=%s-%s\n' "$SCRIPT_RAW_URL" "$(date +%s)" "$RANDOM"
+}
+
+_extract_script_version() {
+    local line
+    line=$(grep -m1 '^readonly VERSION=') || return 1
+    [[ $line =~ ^readonly\ VERSION=\"([0-9]+\.[0-9]+\.[0-9]+)\"$ ]] || return 1
+    printf '%s\n' "${BASH_REMATCH[1]}"
+}
+
 _fetch_script_tmp() {
-    local connect_timeout="${1:-10}"
-    local max_time="${2:-}"
-    local tmp_file
-    tmp_file=$(mktemp 2>/dev/null) || return 1
-    if [[ -n "$max_time" ]]; then
-        if ! curl -sL --connect-timeout "$connect_timeout" --max-time "$max_time" -o "$tmp_file" "$SCRIPT_RAW_URL"; then
-            rm -f "$tmp_file"
-            return 1
-        fi
-    else
-        if ! curl -sL --connect-timeout "$connect_timeout" -o "$tmp_file" "$SCRIPT_RAW_URL"; then
-            rm -f "$tmp_file"
-            return 1
-        fi
+    local url="${1:-$SCRIPT_RAW_URL}" expected="${2:-}" tmp_file downloaded
+    tmp_file=$(mktemp) || return 1
+    if ! curl -fsSL --connect-timeout "$CURL_TIMEOUT_NORMAL" --max-time "$CURL_TIMEOUT_DOWNLOAD" \
+            -o "$tmp_file" "$url" ||
+       ! downloaded=$(_extract_script_version < "$tmp_file") ||
+       [[ -n $expected && $downloaded != "$expected" ]] ||
+       ! grep -q '^main_menu() {' "$tmp_file" || ! "$BASH" -n "$tmp_file"; then
+        rm -f -- "$tmp_file"
+        return 1
     fi
     echo "$tmp_file"
 }
 
-# 提取脚本版本号
-_extract_script_version() {
-    local file="$1"
-    [[ -f "$file" ]] || return 1
-    grep -m1 '^readonly VERSION=' "$file" 2>/dev/null | cut -d'"' -f2
+# 缓存仅供首页提示，写入失败不影响手动检查。
+_refresh_script_version() {
+    local header version cache_tmp
+    header=$(curl -fsSL --retry 1 --retry-delay 1 --connect-timeout "$CURL_TIMEOUT_FAST" --max-time "$CURL_TIMEOUT_NORMAL" \
+        --range 0-4095 "$1") || return 1
+    version=$(_extract_script_version <<< "$header") || return 1
+    _init_version_cache
+    if cache_tmp=$(mktemp "$SCRIPT_VERSION_CACHE_FILE.XXXXXXXX" 2>/dev/null); then
+        if ! printf '%s\n' "$version" > "$cache_tmp" || ! mv -f -- "$cache_tmp" "$SCRIPT_VERSION_CACHE_FILE"; then
+            rm -f -- "$cache_tmp"
+        fi
+    fi
+    printf '%s\n' "$version"
 }
 
 # 下载脚本到指定路径
 _download_script_to() {
     local target="$1"
     local tmp_file
-    tmp_file=$(_fetch_script_tmp 10) || return 1
+    tmp_file=$(_fetch_script_tmp) || return 1
     if mv "$tmp_file" "$target" 2>/dev/null; then
         return 0
     fi
@@ -7389,64 +7402,6 @@ _download_script_to() {
     fi
     rm -f "$tmp_file"
     return 1
-}
-
-# 获取最新标签版本号（无缓存）
-_get_latest_tag_version() {
-    local repo="$1"
-    local result version
-
-    result=$(curl -sL --connect-timeout 5 --max-time 10 \
-    "https://api.github.com/repos/${repo}/tags?per_page=1" 2>/dev/null)
-
-    [[ -z "$result" ]] && return 1
-
-    version=$(echo "$result" | jq -r '.[0].name // empty' 2>/dev/null | sed 's/^v//')
-
-    [[ -z "$version" ]] && return 1
-
-    echo "$version"
-}
-
-_get_latest_script_version_from_raw() {
-    local version
-    version=$(curl -sL --connect-timeout 5 --max-time 10 "$SCRIPT_RAW_URL" 2>/dev/null | sed -n 's/^readonly VERSION="\([^"]*\)"/\1/p' | head -n1)
-    [[ -z "$version" ]] && return 1
-    echo "$version"
-}
-
-# 获取脚本最新版本号（优先 release，失败则 tag，带缓存）
-_get_latest_script_version() {
-    local use_cache="${1:-true}"
-    local force="${2:-false}"
-    local version=""
-
-    _init_version_cache
-    if [[ "$force" != "true" ]] && _is_cache_fresh "$SCRIPT_VERSION_CACHE_FILE"; then
-        cat "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null
-        return 0
-    fi
-
-    if [[ "$force" != "true" && "$use_cache" == "true" ]]; then
-        local cached_version
-        cached_version=$(cat "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null)
-        if [[ -n "$cached_version" ]]; then
-            echo "$cached_version"
-            return 0
-        fi
-    fi
-
-    version=$(_get_latest_version "$SCRIPT_REPO" "false" "true" 2>/dev/null)
-    if [[ -z "$version" ]]; then
-        version=$(_get_latest_tag_version "$SCRIPT_REPO")
-    fi
-    if [[ -z "$version" ]]; then
-        version=$(_get_latest_script_version_from_raw)
-    fi
-    [[ -z "$version" ]] && return 1
-
-    echo "$version" > "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null || true
-    echo "$version"
 }
 
 # 语义化版本比较（v1 > v2 返回 0）
@@ -7465,30 +7420,21 @@ _version_gt() {
 
 # 后台异步检查脚本版本（用于主菜单提示）
 _check_script_update_async() {
-    _init_version_cache
     if _is_cache_fresh "$SCRIPT_VERSION_CACHE_FILE"; then
         return 0
     fi
     (
-        _get_latest_script_version "false" "true" >/dev/null 2>&1 || exit 0
-    ) &
-}
-
-_has_script_update() {
-    [[ -f "$SCRIPT_VERSION_CACHE_FILE" ]] || return 1
-    local remote_ver
-    remote_ver=$(cat "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null)
-    [[ -z "$remote_ver" ]] && return 1
-    _version_gt "$remote_ver" "$VERSION"
+        _refresh_script_version "$(_script_check_url)" || :
+    ) >/dev/null 2>&1 &
 }
 
 _get_script_update_info() {
-    [[ -f "$SCRIPT_VERSION_CACHE_FILE" ]] || return 1
     local remote_ver
-    remote_ver=$(cat "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null)
-    if _version_gt "$remote_ver" "$VERSION"; then
-        echo "$remote_ver"
-    fi
+    _is_cache_fresh "$SCRIPT_VERSION_CACHE_FILE" || return 1
+    remote_ver=$(cat "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null) || return 1
+    [[ $remote_ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    _version_gt "$remote_ver" "$VERSION" || return 1
+    echo "$remote_ver"
 }
 
 _get_snell_versions_from_kb() {
@@ -26821,41 +26767,30 @@ do_update() {
     echo -e "  当前版本: ${G}v${VERSION}${NC}"
     _info "检查最新版本..."
     
-    _init_version_cache
-    local tmp_file="" remote_ver=""
-    remote_ver=$(_get_latest_script_version "true" "false")
-    if [[ -z "$remote_ver" ]]; then
-        _err "无法获取远程版本信息"
+    local url tmp_file remote_ver confirm
+    url=$(_script_check_url)
+    if ! remote_ver=$(_refresh_script_version "$url"); then
+        _err "无法从 GitHub 获取有效版本号，请检查网络后重试"
         return 1
     fi
-    
+
     echo -e "  最新版本: ${C}v${remote_ver}${NC}"
-    
-    # 比较版本 - 只有远程版本更新时才提示更新
     if ! _version_gt "$remote_ver" "$VERSION"; then
         _ok "已是最新版本"
         return 0
     fi
-    
+
     _line
-    read -rp "  发现新版本，是否更新? [Y/n]: " confirm
-    if [[ "$confirm" =~ ^[nN]$ ]]; then
+    if ! read -rp "  发现新版本，是否更新? [Y/n]: " confirm || [[ ! "$confirm" =~ ^([yY]|[yY][eE][sS])?$ ]]; then
         return 0
     fi
-    
+
     _info "更新中..."
-    tmp_file=$(_fetch_script_tmp 10)
-    if [[ -z "$tmp_file" || ! -f "$tmp_file" ]]; then
-        _err "下载失败，请检查网络连接"
+    if ! tmp_file=$(_fetch_script_tmp "$url" "$remote_ver"); then
+        _err "下载失败、脚本无效或版本已变化，已保留当前脚本，请重新检查更新"
         return 1
     fi
-    local downloaded_ver
-    downloaded_ver=$(_extract_script_version "$tmp_file")
-    if [[ -n "$downloaded_ver" && "$downloaded_ver" != "$remote_ver" ]]; then
-        remote_ver="$downloaded_ver"
-        echo "$remote_ver" > "$SCRIPT_VERSION_CACHE_FILE" 2>/dev/null
-    fi
-    
+
     # 获取当前脚本路径
     local script_path=$(readlink -f "$0")
     local script_dir=$(dirname "$script_path")
@@ -26940,10 +26875,8 @@ main_menu() {
         local xray_ver_with_status singbox_ver_with_status
         xray_ver_with_status=$(_get_core_version_with_status "xray" "XTLS/Xray-core")
         singbox_ver_with_status=$(_get_core_version_with_status "sing-box" "SagerNet/sing-box")
-        local script_update_ver=""
-        if _has_script_update; then
-            script_update_ver=$(_get_script_update_info)
-        fi
+        local script_update_ver
+        script_update_ver=$(_get_script_update_info) || script_update_ver=""
 
         # 启动异步版本检查（后台，仅首次进入时触发）
         if [[ -z "$_version_check_started" ]]; then
