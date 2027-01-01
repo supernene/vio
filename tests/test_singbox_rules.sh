@@ -4,6 +4,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 export DB_FILE="$tmp/db.json" CFG="$tmp/config"
+SINGBOX_LOG_DIR="$tmp/sb-logs"
 mkdir -p "$CFG/ruleset" "$CFG/ruleset-src"
 
 for fn in db_get_routing_rules db_add_routing_rule gen_singbox_routing_rules \
@@ -135,6 +136,7 @@ mixed=$(gen_singbox_routing_rules)
     }' "$DB_FILE" > "$tmp/db-next"
     mv "$tmp/db-next" "$DB_FILE"
     _apply_singbox_config active || exit 1
+    jq -e --arg file "$SINGBOX_LOG_DIR/access.log" '.log == {level:"info",timestamp:true,output:$file}' "$CFG/singbox.json" >/dev/null
     [[ $(jq '.route.rules | map(select(.rule_set)) | length' "$CFG/singbox.json") -gt 0 ]]
     jq -e '.inbounds[] | select(.type=="anytls" and .listen_port==443) | .users[] | select(.name=="anytls-default" and .password=="keep-password")' "$CFG/singbox.json" >/dev/null
     jq '.singbox.anytls.users=[{name:"added",uuid:"new-user-password"}]' "$DB_FILE" > "$tmp/db-next"

@@ -7,6 +7,7 @@ if [[ $(uname -s) == MSYS* ]]; then
     tmp=$(cygpath -m "$tmp")  # Native sing-box reads the certificate paths from JSON.
 fi
 CFG="$tmp/config"
+SINGBOX_LOG_DIR="$tmp/sb-logs"
 DB_FILE="$CFG/db.json"
 SINGBOX_PROTOCOLS='anytls hy2 tuic'
 binary=$(command -v sing-box)
@@ -70,11 +71,14 @@ B='{"server":"proxy-b.example.test","port":25443,"password":"fixture-b","sni":"e
 jq -n --argjson a "$A" '{singbox:{anytls:$a},xray:{vless:{port:16000}}}' > "$DB_FILE"
 printf '{"unrelated":true}\n' > "$CFG/config.json"
 _apply_singbox_config active
+jq -e --arg file "$SINGBOX_LOG_DIR/access.log" '.log == {level:"info",timestamp:true,output:$file}' "$CFG/singbox.json" >/dev/null
 jq -ce '.inbounds[0] | select(.tag=="anytls-in-24443" and .listen=="127.0.0.1" and .listen_port==31443 and
     .users==[{name:"anytls-default",password:"fixture-a"},{name:"anytls-alice",password:"fixture-alice"}])' \
     "$CFG/singbox.json" > "$tmp/inbound-a"
 
+printf 'previous session' > "$SINGBOX_LOG_DIR/access.log"
 register_protocol anytls "$B"
+[[ $(cat "$SINGBOX_LOG_DIR/access.log") == 'previous session' ]]
 jq -e '.singbox.anytls | type=="array" and length==2' "$DB_FILE" >/dev/null
 jq -ce '.inbounds[] | select(.tag=="anytls-in-24443")' "$CFG/singbox.json" | cmp - "$tmp/inbound-a"
 jq -e '(.inbounds | length)==2 and any(.inbounds[]; .tag=="anytls-in-25443" and .listen=="::" and .listen_port==25443 and
@@ -115,6 +119,16 @@ assert_unchanged() {
     $running
 }
 
+# An unusable default log file must not cause a service restart.
+: > "$tmp/service-events"
+mv "$SINGBOX_LOG_DIR/access.log" "$tmp/saved.log"
+mkdir "$SINGBOX_LOG_DIR/access.log"
+if _apply_singbox_config active; then exit 1; fi
+assert_unchanged
+[[ ! -s "$tmp/service-events" ]]
+rmdir "$SINGBOX_LOG_DIR/access.log"
+mv "$tmp/saved.log" "$SINGBOX_LOG_DIR/access.log"
+
 # One bad node must not publish a partial config containing only the good nodes.
 : > "$tmp/service-events"
 if register_protocol anytls '{"port":25444}'; then exit 1; fi
@@ -149,6 +163,10 @@ jq -e '([.inbounds[] | select(.type=="hysteria2")] | length)==2 and
 _change_singbox_nodes delete hy2 all
 _change_singbox_nodes delete tuic all
 
+jq --arg path "$tmp/custom.log" '.log.output=$path' "$CFG/singbox.json" > "$tmp/custom.json"
+mv "$tmp/custom.json" "$CFG/singbox.json"
+_apply_singbox_config active
+[[ $(jq -r '.log.output' "$CFG/singbox.json") == "$tmp/custom.log" ]]
 cp "$DB_FILE" "$tmp/db-last"
 cp "$CFG/singbox.json" "$tmp/config-last"
 fail_stop=true

@@ -1,6 +1,6 @@
 #!/bin/bash 
 #═══════════════════════════════════════════════════════════════════════════════
-#  多协议代理一键部署脚本 v3.5.8 [服务端]
+#  多协议代理一键部署脚本 v3.5.9 [服务端]
 #  
 #  架构升级:
 #    • Xray 核心: 处理 TCP/TLS 协议 (VLESS/VMess/Trojan/SOCKS/SS2022)
@@ -17,7 +17,7 @@
 #  项目地址: https://github.com/Zyx0rx/vless-all-in-one
 #═══════════════════════════════════════════════════════════════════════════════
 
-readonly VERSION="3.5.8"
+readonly VERSION="3.5.9"
 readonly AUTHOR="Zyx0rx"
 readonly REPO_URL="https://github.com/supernene/vio"
 readonly SCRIPT_REPO="supernene/vio"
@@ -2247,6 +2247,122 @@ remove_cron_entry() {
     current=$(crontab -l 2>/dev/null || true)
     printf '%s
 ' "$current" | grep -v "$tag" | crontab -
+}
+
+# 按归档完成时间保留至少 30 天；即使当前文件为空，也检查旧归档。
+_rotate_proxy_log() {
+    local file=$1 day=$2 cutoff=$3 archive tmp mtime inode size state attempt
+    [[ ! -L ${file%/*} && ! -L $file ]] || return 0
+    for archive in "$file".vio-????????; do
+        [[ -f $archive && ! -L $archive && ${archive##*.vio-} =~ ^[0-9]{8}$ ]] || continue
+        mtime=$(stat -c %Y -- "$archive") || return 1
+        [[ $mtime =~ ^[0-9]+$ ]] || return 1
+        if (( mtime <= cutoff )); then
+            rm -f -- "$archive" || return 1
+        fi
+    done
+    archive="$file.vio-$day"
+    if [[ -f $file && -s $file && ! -e $archive && ! -L $archive ]]; then
+        [[ $(stat -c %h -- "$file") == 1 ]] || return 0
+        inode=$(stat -c '%d:%i' -- "$file") || return 1
+        # 同目录临时文件，复制成功才发布；硬链接避免同日重复执行覆盖旧归档。
+        tmp=$(mktemp "$file.tmp.XXXXXXXX") || return 1
+        if ! cat -- "$file" > "$tmp" || ! ln -- "$tmp" "$archive"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+        rm -f -- "$tmp" || return 1
+        # 繁忙时只补复制新增字节。文件被替换、缩短或持续写入时保留原日志。
+        for attempt in 1 2 3; do
+            size=$(stat -c %s -- "$archive") || break
+            state=$(stat -c '%d:%i:%h:%s' -- "$file") || break
+            [[ $state == "$inode:1:"* ]] || break
+            if [[ ${state##*:} == "$size" ]]; then
+                : > "$file" || return 1
+                return 0
+            fi
+            (( attempt < 3 && ${state##*:} > size )) || break
+            tail -c +"$((size + 1))" -- "$file" >> "$archive" || break
+        done
+        rm -f -- "$archive"
+        return 1
+    fi
+}
+
+_cleanup_proxy_logs() {
+    local now day file logs output failed=0
+    local xr="${XRAY_LOG_DIR:-/var/log/xray}" sb="${SINGBOX_LOG_DIR:-/var/log/sing-box}"
+    local -a files=()
+    now=$(date +%s) || return 1
+    day=$(date +%Y%m%d) || return 1
+    if [[ -s "$CFG/config.json" ]]; then
+        logs=$(jq -ce '.log // {}' "$CFG/config.json") || return 1
+        [[ $(jq -r '.access' <<< "$logs") == "$xr/access.log" ]] && files+=("$xr/access.log")
+        [[ $(jq -r '.error' <<< "$logs") == "$xr/error.log" ]] && files+=("$xr/error.log")
+    fi
+    if [[ -s "$CFG/singbox.json" ]]; then
+        output=$(jq -r '.log.output // empty' "$CFG/singbox.json") || return 1
+        [[ $output == "$sb/access.log" ]] && files+=("$sb/access.log")
+    fi
+    for file in "${files[@]}"; do
+        _rotate_proxy_log "$file" "$day" "$((now - 30 * 86400))" || failed=1
+    done
+    return "$failed"
+}
+
+# 无 crontab 时才允许从空表开始；读取出错时绝不覆盖现有任务。
+_proxy_log_cron() {
+    local mode=$1 current entry="" tag='# vio-proxy-log-cleanup'
+    local script="${2:-/usr/local/bin/vless-server.sh}" err_file err
+    command -v crontab >/dev/null || return 1
+    err_file=$(mktemp) || return 1
+    if ! current=$(LC_ALL=C crontab -l 2>"$err_file"); then
+        err=$(<"$err_file")
+        rm -f -- "$err_file"
+        case "$err" in
+            'no crontab for root'|*"'root': No such file or directory"|*'root: No such file or directory') current="" ;;
+            *) return 1 ;;
+        esac
+    else
+        rm -f -- "$err_file"
+    fi
+    if [[ $mode == install ]]; then
+        [[ -f "$script" ]] || return 1
+        printf -v entry '0 4 * * * /bin/bash %q --cleanup-proxy-logs %s' "$script" "$tag"
+        if grep -Fxq -- "$entry" <<< "$current" && [[ $(grep -Fc -- "$tag" <<< "$current") == 1 ]]; then
+            return 0
+        fi
+    elif [[ $mode == remove ]]; then
+        [[ $current == *"$tag"* ]] || return 0
+    else
+        return 1
+    fi
+    if [[ -n $current ]]; then
+        current=$(awk '!/ # vio-proxy-log-cleanup$/' <<< "$current") || return 1
+    fi
+    {
+        if [[ -n $current ]]; then printf '%s\n' "$current"; fi
+        if [[ -n $entry ]]; then printf '%s\n' "$entry"; fi
+    } | crontab -
+}
+
+_setup_proxy_log_cleanup() {
+    [[ -s "$CFG/config.json" || -s "$CFG/singbox.json" ]] || return 0
+    if ! _proxy_log_cron install; then
+        _warn "未能设置每日归档代理日志的任务，请检查 crontab 和系统脚本"
+    elif [[ $DISTRO == alpine ]]; then
+        local daemon
+        for daemon in crond cronie; do
+            if rc-service "$daemon" status >/dev/null 2>&1 || rc-service "$daemon" start >/dev/null 2>&1; then
+                rc-update add "$daemon" default >/dev/null 2>&1 || _warn "请检查 $daemon 开机自启"
+                return 0
+            fi
+        done
+        _warn "cron 未运行，代理日志自动清理尚未生效"
+    elif ! systemctl is-active --quiet cron crond 2>/dev/null; then
+        systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 ||
+            _warn "cron 未运行，代理日志自动清理尚未生效"
+    fi
 }
 
 # 创建流量统计定时任务
@@ -9770,7 +9886,6 @@ generate_singbox_config() {
     local base_config=""
     if [[ "$has_routing" == "true" ]]; then
         base_config=$(jq -n --argjson outbounds "$outbounds" '{
-            log: {level: "warn", timestamp: true},
             inbounds: [],
             outbounds: $outbounds,
             route: {rules: [], final: "direct"}
@@ -9790,7 +9905,6 @@ generate_singbox_config() {
         fi
     else
         base_config=$(jq -n --argjson direct "$direct_outbound" '{
-            log: {level: "warn", timestamp: true},
             inbounds: [],
             outbounds: [$direct]
         }')
@@ -9915,7 +10029,22 @@ generate_singbox_config() {
     fi
 
     # 先构建并验证临时文件，下载或语法失败时保留当前运行配置。
-    base_config=$(echo "$base_config" | jq --argjson ibs "$inbounds" '.inbounds = $ibs') || return 1
+    local log_dir="${SINGBOX_LOG_DIR:-/var/log/sing-box}" log_output=""
+    if [[ -s "$CFG/singbox.json" ]]; then
+        log_output=$(jq -r '.log.output | strings' "$CFG/singbox.json" 2>/dev/null) || log_output=""
+    fi
+    if [[ -z "$log_output" || "$log_output" == "$log_dir/access.log" ]]; then
+        log_output="$log_dir/access.log"
+        # 重建只检查可追加，不截断已有日志。
+        if [[ -L "$log_dir" || -L "$log_output" || ( -e "$log_output" && ! -f "$log_output" ) ]] ||
+           ! (umask 077; mkdir -p -- "$log_dir" && : >> "$log_output"); then
+            _err "无法写入 Sing-box 日志: $log_output，保留原配置"
+            return 1
+        fi
+    fi
+    base_config=$(jq --argjson ibs "$inbounds" --arg output "$log_output" '
+        .inbounds = $ibs | .log = {level:"info", timestamp:true, output:$output}
+    ' <<< "$base_config") || return 1
     if echo "$base_config" | jq -e 'any(.route.rules[]?; any(.rule_set[]?; startswith("geosite-")))' >/dev/null; then
         base_config=$(echo "$base_config" | jq '.route.rules = ([{action:"sniff"}] + .route.rules)') || return 1
     fi
@@ -13879,17 +14008,16 @@ test_routing() {
         echo ""
         echo -e "  ${Y}调试命令 (Sing-box):${NC}"
         echo -e "  • 检查配置语法: ${C}sing-box check -c /etc/vless-reality/singbox.json${NC}"
-        if [[ "$DISTRO" == "alpine" ]]; then
-            # Alpine OpenRC 日志命令
-            echo -e "  • 开启调试日志: ${C}sed -i 's/\"level\":\"warn\"/\"level\":\"debug\"/' /etc/vless-reality/singbox.json && rc-service vless-singbox restart${NC}"
-            echo -e "  • 查看实时日志: ${C}tail -f /var/log/vless/singbox.log${NC}"
-            echo -e "  • 关闭调试日志: ${C}sed -i 's/\"level\":\"debug\"/\"level\":\"warn\"/' /etc/vless-reality/singbox.json && rc-service vless-singbox restart${NC}"
-        else
-            # systemd 日志命令
-            echo -e "  • 开启调试日志: ${C}sed -i 's/\"level\":\"warn\"/\"level\":\"debug\"/' /etc/vless-reality/singbox.json && systemctl restart vless-singbox${NC}"
+        local log_output restart_cmd="systemctl restart vless-singbox"
+        log_output=$(jq -r '.log.output // empty' "$CFG/singbox.json" 2>/dev/null)
+        [[ "$DISTRO" == alpine ]] && restart_cmd="rc-service vless-singbox restart"
+        echo -e "  • 开启调试日志: ${C}sed -i -E 's/\"level\"[[:space:]]*:[[:space:]]*\"(warn|info)\"/\"level\":\"debug\"/' $CFG/singbox.json && $restart_cmd${NC}"
+        if [[ -n "$log_output" ]]; then
+            printf '  • 查看实时日志: tail -f -- %q\n' "$log_output"
+        elif [[ "$DISTRO" != alpine ]]; then
             echo -e "  • 查看实时日志: ${C}journalctl -u vless-singbox -f${NC}"
-            echo -e "  • 关闭调试日志: ${C}sed -i 's/\"level\":\"debug\"/\"level\":\"warn\"/' /etc/vless-reality/singbox.json && systemctl restart vless-singbox${NC}"
         fi
+        echo -e "  • 关闭调试日志: ${C}sed -i -E 's/\"level\"[[:space:]]*:[[:space:]]*\"debug\"/\"level\":\"info\"/' $CFG/singbox.json && $restart_cmd${NC}"
     fi
     
     return 0
@@ -18956,6 +19084,8 @@ do_uninstall() {
         [[ -f "$CFG/cert_domain" ]] && cp "$CFG/cert_domain" "$cert_backup_dir/" 2>/dev/null
     fi
     
+    _proxy_log_cron remove || _warn "请检查并移除 vio-proxy-log-cleanup 定时任务"
+
     # 删除配置目录（但保留证书）
     find "$CFG" -name "*.json" -delete 2>/dev/null
     find "$CFG" -name "*.join" -delete 2>/dev/null
@@ -20373,6 +20503,8 @@ do_install_server() {
     
     if $install_ok; then
         create_shortcut   # 安装成功才创建快捷命令
+
+        _setup_proxy_log_cleanup
 
         # 已启用 TG 通知且当前安装的是 Xray 协议时，自动补齐流量统计定时任务
         if [[ "${PROTO_KIND[$current_protocol]}" == "xray" ]]; then
@@ -24122,6 +24254,39 @@ manage_cloudflare_tunnel() {
 # 日志查看
 #═══════════════════════════════════════════════════════════════════════════════
 
+_show_proxy_log_history() {
+    local xr="${XRAY_LOG_DIR:-/var/log/xray}" sb="${SINGBOX_LOG_DIR:-/var/log/sing-box}"
+    local base file choice
+    local -a archives=()
+    echo "  日期为归档日，未归档的内容请查看服务日志。"
+    for base in "$xr/access.log" "$xr/error.log" "$sb/access.log"; do
+        [[ ! -L ${base%/*} ]] || continue
+        for file in "$base".vio-????????; do
+            [[ -f $file && ! -L $file && ${file##*.vio-} =~ ^[0-9]{8}$ ]] || continue
+            archives+=("$file")
+            printf '  %d) %s\n' "${#archives[@]}" "$file"
+        done
+    done
+    if (( ${#archives[@]} == 0 )); then
+        _warn "暂无归档，每天 04:00 归档非空的默认日志"
+    else
+        read -rp "  查看归档序号 (0 返回): " choice || return 0
+        [[ $choice != 0 ]] || return 0
+        if [[ $choice =~ ^[1-9][0-9]{0,5}$ ]] && (( choice <= ${#archives[@]} )); then
+            file=${archives[choice-1]}
+            if command -v less >/dev/null 2>&1 && [[ -t 1 ]]; then
+                LESSSECURE=1 less -- "$file"
+            else
+                printf '  最近 50 行，完整文件：%s\n' "$file"
+                tail -n 50 -- "$file"
+            fi
+        else
+            _err "无效选择"
+        fi
+    fi
+    _pause
+}
+
 show_logs() {
     _header
     echo -e "  ${W}运行日志${NC}"
@@ -24131,6 +24296,7 @@ show_logs() {
     echo -e "  ${G}2${NC}) 查看 Watchdog 日志 (最近 50 行)"
     echo -e "  ${G}3${NC}) 查看服务日志 (按协议选择)"
     echo -e "  ${G}4${NC}) 实时跟踪脚本日志"
+    echo -e "  ${G}5${NC}) 查看代理历史日志 (最近 30 天)"
     echo -e "  ${G}0${NC}) 返回"
     _line
     
@@ -24172,6 +24338,7 @@ show_logs() {
                 _warn "日志文件不存在"
             fi
             ;;
+        5) _show_proxy_log_history ;;
         0|"")
             return
             ;;
@@ -24205,10 +24372,10 @@ show_service_logs() {
         ((idx++))
     fi
     
-    # Sing-box 协议组 (hy2/tuic)
+    # Sing-box 协议组 (AnyTLS/HY2/TUIC)
     local singbox_protocols=$(get_singbox_protocols)
     if [[ -n "$singbox_protocols" ]]; then
-        echo -e "  ${G}$idx${NC}) Sing-box 服务日志 (hy2/tuic)"
+        echo -e "  ${G}$idx${NC}) Sing-box 服务日志 (AnyTLS/HY2/TUIC)"
         proto_array+=("singbox")
         ((idx++))
     fi
@@ -24271,6 +24438,20 @@ show_service_logs() {
     echo -e "  ${C}$selected 服务日志 (最近 50 行):${NC}"
     _line
     
+    local log_output log_files="" shown=false
+    case $selected in
+        singbox) log_files=$(jq -r '.log.output // empty' "$CFG/singbox.json" 2>/dev/null) ;;
+        xray) log_files=$(jq -r '.log | .access, .error | strings' "$CFG/config.json" 2>/dev/null) ;;
+    esac
+    while IFS= read -r log_output; do
+        [[ -f "$log_output" && -r "$log_output" && -s "$log_output" ]] || continue
+        printf '%s:\n' "$log_output"
+        tail -n 50 -- "$log_output" && shown=true
+    done <<< "$log_files"
+    if $shown; then
+        _pause
+        return
+    fi
     if [[ "$DISTRO" == "alpine" ]]; then
         # Alpine: 从系统日志中过滤
         if [[ -f /var/log/messages ]]; then
@@ -26721,6 +26902,8 @@ main_menu() {
     # 自动更新系统脚本 (确保 vless 命令始终是最新版本)
     _auto_update_system_script
 
+    _setup_proxy_log_cleanup
+
     # 初始化版本缓存目录
     _init_version_cache
 
@@ -26858,6 +27041,11 @@ case "${1:-}" in
         deploy_acme_certificate "${2:-}"
         exit $?
         ;;
+    --cleanup-proxy-logs)
+        check_root
+        _cleanup_proxy_logs
+        exit $?
+        ;;
     --sync-traffic)
         # 静默模式：用于定时任务
         init_db
@@ -26901,6 +27089,7 @@ case "${1:-}" in
         echo "用法: $0 [选项]"
         echo ""
         echo "选项:"
+        echo "  --cleanup-proxy-logs 每日归档 Xray 和 Sing-box 默认日志，滚动保留最近 30 天"
         echo "  --sync-traffic       同步流量数据到数据库 (用于定时任务)"
         echo "  --show-traffic       显示实时流量统计"
         echo "  --check-expire       检查并禁用过期用户 (用于定时任务)"
